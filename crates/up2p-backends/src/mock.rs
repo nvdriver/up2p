@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use up2p_core::{
-    BackendCapabilities, BackendKind, BufferId, ExportedMemory, GpuBackend, GpuDevice, GpuInfo,
-    GpuVendor, PeerMappingId, Result, SyncToken, Up2pError,
+    BackendCapabilities, BackendKind, BufferId, DataType, ExportedMemory, GpuBackend, GpuDevice,
+    GpuInfo, GpuVendor, PeerMappingId, ReduceOp, ReduceParams, Result, SyncToken, Up2pError,
 };
 
 #[derive(Default)]
@@ -26,6 +26,7 @@ pub struct MockFabric {
     inner: Mutex<MockFabricInner>,
     p2p_writes: AtomicU64,
     p2p_bytes: AtomicU64,
+    gpu_reduces: AtomicU64,
 }
 
 impl MockFabric {
@@ -41,9 +42,14 @@ impl MockFabric {
         self.p2p_bytes.load(Ordering::Relaxed)
     }
 
+    pub fn gpu_reduce_count(&self) -> u64 {
+        self.gpu_reduces.load(Ordering::Relaxed)
+    }
+
     pub fn reset_counters(&self) {
         self.p2p_writes.store(0, Ordering::Relaxed);
         self.p2p_bytes.store(0, Ordering::Relaxed);
+        self.gpu_reduces.store(0, Ordering::Relaxed);
     }
 }
 
@@ -285,6 +291,113 @@ impl GpuDevice for MockDevice {
         self.fabric.p2p_writes.fetch_add(1, Ordering::Relaxed);
         self.fabric.p2p_bytes.fetch_add(len, Ordering::Relaxed);
         Ok(SyncToken::Immediate)
+    }
+
+    fn reduce_in_place(
+        &self,
+        params: ReduceParams,
+        _wait_on: Option<&SyncToken>,
+    ) -> Result<Option<SyncToken>> {
+        let byte_len = params.num_elements * params.dtype.elem_size();
+        if byte_len == 0 {
+            return Ok(Some(SyncToken::Immediate));
+        }
+        let dst_off = usize::try_from(params.dst_offset)
+            .map_err(|_| Up2pError::InvalidArgument("dst_offset overflow".to_string()))?;
+        let src_off = usize::try_from(params.src_offset)
+            .map_err(|_| Up2pError::InvalidArgument("src_offset overflow".to_string()))?;
+
+        let mut guard = self.fabric.inner.lock().unwrap();
+        let src_copy = {
+            let src_buf = guard
+                .buffers
+                .get(&(self.info.bdf.clone(), params.src))
+                .ok_or_else(|| {
+                    Up2pError::InvalidArgument(format!("unknown src buffer {:?}", params.src))
+                })?;
+            let src_end = src_off
+                .checked_add(byte_len)
+                .ok_or_else(|| Up2pError::InvalidArgument("src range overflow".to_string()))?;
+            if src_end > src_buf.len() {
+                return Err(Up2pError::InvalidArgument(
+                    "reduce src range out of bounds".to_string(),
+                ));
+            }
+            src_buf[src_off..src_end].to_vec()
+        };
+
+        let dst_buf = guard
+            .buffers
+            .get_mut(&(self.info.bdf.clone(), params.dst))
+            .ok_or_else(|| {
+                Up2pError::InvalidArgument(format!("unknown dst buffer {:?}", params.dst))
+            })?;
+        let dst_end = dst_off
+            .checked_add(byte_len)
+            .ok_or_else(|| Up2pError::InvalidArgument("dst range overflow".to_string()))?;
+        if dst_end > dst_buf.len() {
+            return Err(Up2pError::InvalidArgument(
+                "reduce dst range out of bounds".to_string(),
+            ));
+        }
+
+        let dst_slice = &mut dst_buf[dst_off..dst_end];
+        match params.dtype {
+            DataType::F32 => {
+                let (d_chunks, _) = dst_slice.as_chunks_mut::<4>();
+                let (s_chunks, _) = src_copy.as_chunks::<4>();
+                for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+                    let a = f32::from_le_bytes(*d);
+                    let b = f32::from_le_bytes(*s);
+                    let out = match params.op {
+                        ReduceOp::Sum => a + b,
+                        ReduceOp::Min => a.min(b),
+                        ReduceOp::Max => a.max(b),
+                    };
+                    *d = out.to_le_bytes();
+                }
+            }
+            DataType::F64 => {
+                let (d_chunks, _) = dst_slice.as_chunks_mut::<8>();
+                let (s_chunks, _) = src_copy.as_chunks::<8>();
+                for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+                    let a = f64::from_le_bytes(*d);
+                    let b = f64::from_le_bytes(*s);
+                    let out = match params.op {
+                        ReduceOp::Sum => a + b,
+                        ReduceOp::Min => a.min(b),
+                        ReduceOp::Max => a.max(b),
+                    };
+                    *d = out.to_le_bytes();
+                }
+            }
+            DataType::I32 => {
+                let (d_chunks, _) = dst_slice.as_chunks_mut::<4>();
+                let (s_chunks, _) = src_copy.as_chunks::<4>();
+                for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+                    let a = i32::from_le_bytes(*d);
+                    let b = i32::from_le_bytes(*s);
+                    let out = match params.op {
+                        ReduceOp::Sum => a.wrapping_add(b),
+                        ReduceOp::Min => a.min(b),
+                        ReduceOp::Max => a.max(b),
+                    };
+                    *d = out.to_le_bytes();
+                }
+            }
+            DataType::U8 => {
+                for (d, &s) in dst_slice.iter_mut().zip(src_copy.iter()) {
+                    *d = match params.op {
+                        ReduceOp::Sum => d.wrapping_add(s),
+                        ReduceOp::Min => (*d).min(s),
+                        ReduceOp::Max => (*d).max(s),
+                    };
+                }
+            }
+        }
+
+        self.fabric.gpu_reduces.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(SyncToken::Immediate))
     }
 
     fn synchronize(&self) -> Result<()> {

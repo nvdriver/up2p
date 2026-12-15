@@ -13,11 +13,13 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use up2p_core::{
-    BackendCapabilities, BackendKind, BufferId, DmaBufFd, ExportedMemory, GpuBackend, GpuDevice,
-    GpuInfo, GpuVendor, PeerMappingId, Result, SyncFileFd, SyncToken, SystemTopology, Up2pError,
+    BackendCapabilities, BackendKind, BufferId, DataType, DmaBufFd, ExportedMemory, GpuBackend,
+    GpuDevice, GpuInfo, GpuVendor, PeerMappingId, ReduceOp, ReduceParams, Result, SyncFileFd,
+    SyncToken, SystemTopology, Up2pError,
 };
 
 use crate::vk_ffi::*;
+use crate::vk_spirv::{build_reduce_shader, WORKGROUP_SIZE_X};
 use crate::BackendProbe;
 
 const VULKAN_LIB_PATHS: &[&str] = &[
@@ -314,6 +316,14 @@ struct VulkanState {
     next_map_id: u64,
     buffers: HashMap<BufferId, VkBufferAlloc>,
     peer_maps: HashMap<PeerMappingId, VkBufferAlloc>,
+    reduce_pipelines: HashMap<(DataType, ReduceOp), VkPipeline>,
+}
+
+struct ComputeResources {
+    desc_set_layout: VkDescriptorSetLayout,
+    pipeline_layout: VkPipelineLayout,
+    desc_pool: VkDescriptorPool,
+    desc_set: VkDescriptorSet,
 }
 
 struct DeviceFns {
@@ -346,6 +356,22 @@ struct DeviceFns {
     destroy_semaphore: PFN_vkDestroySemaphore,
     get_semaphore_fd_khr: Option<PFN_vkGetSemaphoreFdKHR>,
     import_semaphore_fd_khr: Option<PFN_vkImportSemaphoreFdKHR>,
+    create_shader_module: PFN_vkCreateShaderModule,
+    destroy_shader_module: PFN_vkDestroyShaderModule,
+    create_descriptor_set_layout: PFN_vkCreateDescriptorSetLayout,
+    destroy_descriptor_set_layout: PFN_vkDestroyDescriptorSetLayout,
+    create_pipeline_layout: PFN_vkCreatePipelineLayout,
+    destroy_pipeline_layout: PFN_vkDestroyPipelineLayout,
+    create_compute_pipelines: PFN_vkCreateComputePipelines,
+    destroy_pipeline: PFN_vkDestroyPipeline,
+    create_descriptor_pool: PFN_vkCreateDescriptorPool,
+    destroy_descriptor_pool: PFN_vkDestroyDescriptorPool,
+    allocate_descriptor_sets: PFN_vkAllocateDescriptorSets,
+    update_descriptor_sets: PFN_vkUpdateDescriptorSets,
+    cmd_bind_pipeline: PFN_vkCmdBindPipeline,
+    cmd_bind_descriptor_sets: PFN_vkCmdBindDescriptorSets,
+    cmd_push_constants: PFN_vkCmdPushConstants,
+    cmd_dispatch: PFN_vkCmdDispatch,
 }
 
 /// Live Vulkan GPU device exporting/importing Linux `dma-buf` VRAM buffers.
@@ -359,6 +385,7 @@ pub struct VulkanDevice {
     fence: VkFence,
     mem_props: VkPhysicalDeviceMemoryProperties,
     has_sync_fd: bool,
+    compute: Option<ComputeResources>,
     fns: DeviceFns,
     state: Mutex<VulkanState>,
     queue_lock: Mutex<()>,
@@ -375,7 +402,7 @@ impl VulkanDevice {
         info: GpuInfo,
         has_sync_fd: bool,
     ) -> Result<Self> {
-        let queue_family = pick_transfer_queue_family(&inst, pdev)?;
+        let (queue_family, has_compute) = pick_compute_transfer_queue_family(&inst, pdev)?;
         let mut mem_props = VkPhysicalDeviceMemoryProperties::default();
         // SAFETY: Valid `pdev` and `mem_props` pointer.
         unsafe {
@@ -478,6 +505,12 @@ impl VulkanDevice {
             return Err(Up2pError::Backend(format!("vkCreateFence failed ({rc})")));
         }
 
+        let compute = if has_compute {
+            init_compute_resources(device, &fns).ok()
+        } else {
+            None
+        };
+
         Ok(Self {
             _inst: inst,
             info,
@@ -488,12 +521,14 @@ impl VulkanDevice {
             fence,
             mem_props,
             has_sync_fd,
+            compute,
             fns,
             state: Mutex::new(VulkanState {
                 next_buf_id: 0,
                 next_map_id: 0,
                 buffers: HashMap::new(),
                 peer_maps: HashMap::new(),
+                reduce_pipelines: HashMap::new(),
             }),
             queue_lock: Mutex::new(()),
         })
@@ -587,6 +622,115 @@ impl VulkanDevice {
         wait_on: Option<&SyncToken>,
         export_sync_fd: bool,
     ) -> Result<SyncToken> {
+        self.submit_cmd_sync(
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            wait_on,
+            export_sync_fd,
+            |cmd| unsafe {
+                (self.fns.cmd_copy_buffer)(cmd, src, dst, 1, &region);
+            },
+        )
+    }
+
+    fn get_or_create_reduce_pipeline(
+        &self,
+        dtype: DataType,
+        op: ReduceOp,
+    ) -> Result<Option<VkPipeline>> {
+        let Some(compute) = self.compute.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(&pipe) = self
+            .state
+            .lock()
+            .unwrap()
+            .reduce_pipelines
+            .get(&(dtype, op))
+        {
+            return Ok(Some(pipe));
+        }
+        let Some(spirv) = build_reduce_shader(dtype, op) else {
+            return Ok(None);
+        };
+
+        let smci = VkShaderModuleCreateInfo {
+            sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            codeSize: std::mem::size_of_val(spirv.as_slice()),
+            pCode: spirv.as_ptr(),
+        };
+        let mut module: VkShaderModule = 0;
+        let rc = unsafe {
+            (self.fns.create_shader_module)(self.device, &smci, ptr::null(), &mut module)
+        };
+        if rc != VK_SUCCESS {
+            return Err(Up2pError::Backend(format!(
+                "vkCreateShaderModule failed ({rc})"
+            )));
+        }
+
+        let cpci = VkComputePipelineCreateInfo {
+            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module,
+                pName: c"main".as_ptr(),
+                pSpecializationInfo: ptr::null(),
+            },
+            layout: compute.pipeline_layout,
+            basePipelineHandle: 0,
+            basePipelineIndex: -1,
+        };
+        let mut pipeline: VkPipeline = 0;
+        let rc = unsafe {
+            (self.fns.create_compute_pipelines)(
+                self.device,
+                0,
+                1,
+                &cpci,
+                ptr::null(),
+                &mut pipeline,
+            )
+        };
+        unsafe {
+            (self.fns.destroy_shader_module)(self.device, module, ptr::null());
+        }
+        if rc != VK_SUCCESS {
+            return Err(Up2pError::Backend(format!(
+                "vkCreateComputePipelines failed ({rc})"
+            )));
+        }
+
+        let mut guard = self.state.lock().unwrap();
+        match guard.reduce_pipelines.entry((dtype, op)) {
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let existing = *o.get();
+                unsafe { (self.fns.destroy_pipeline)(self.device, pipeline, ptr::null()) };
+                Ok(Some(existing))
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(pipeline);
+                Ok(Some(pipeline))
+            }
+        }
+    }
+
+    fn submit_cmd_sync<F>(
+        &self,
+        wait_stage: VkFlags,
+        wait_on: Option<&SyncToken>,
+        export_sync_fd: bool,
+        record: F,
+    ) -> Result<SyncToken>
+    where
+        F: FnOnce(VkCommandBuffer),
+    {
         let _qguard = self.queue_lock.lock().unwrap();
 
         let mut wait_sem: VkSemaphore = 0;
@@ -673,7 +817,7 @@ impl VulkanDevice {
                         "vkBeginCommandBuffer failed ({rc})"
                     )));
                 }
-                (self.fns.cmd_copy_buffer)(self.cmd_buf, src, dst, 1, &region);
+                record(self.cmd_buf);
                 let rc = (self.fns.end_command_buffer)(self.cmd_buf);
                 if rc != VK_SUCCESS {
                     return Err(Up2pError::Backend(format!(
@@ -685,7 +829,6 @@ impl VulkanDevice {
                     return Err(Up2pError::Backend(format!("vkResetFences failed ({rc})")));
                 }
 
-                let wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
                 let submit = VkSubmitInfo {
                     sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     pNext: ptr::null(),
@@ -760,6 +903,11 @@ impl Drop for VulkanDevice {
             let _ = (self.fns.queue_wait_idle)(self.queue);
         }
         if let Ok(mut guard) = self.state.lock() {
+            for (_, pipe) in guard.reduce_pipelines.drain() {
+                unsafe {
+                    (self.fns.destroy_pipeline)(self.device, pipe, ptr::null());
+                }
+            }
             for (_, alloc) in guard.buffers.drain() {
                 unsafe {
                     (self.fns.destroy_buffer)(self.device, alloc.buffer, ptr::null());
@@ -771,6 +919,21 @@ impl Drop for VulkanDevice {
                     (self.fns.destroy_buffer)(self.device, alloc.buffer, ptr::null());
                     (self.fns.free_memory)(self.device, alloc.memory, ptr::null());
                 }
+            }
+        }
+        if let Some(compute) = &self.compute {
+            unsafe {
+                (self.fns.destroy_descriptor_pool)(self.device, compute.desc_pool, ptr::null());
+                (self.fns.destroy_pipeline_layout)(
+                    self.device,
+                    compute.pipeline_layout,
+                    ptr::null(),
+                );
+                (self.fns.destroy_descriptor_set_layout)(
+                    self.device,
+                    compute.desc_set_layout,
+                    ptr::null(),
+                );
             }
         }
         unsafe {
@@ -1229,6 +1392,125 @@ impl GpuDevice for VulkanDevice {
         )
     }
 
+    fn reduce_in_place(
+        &self,
+        params: ReduceParams,
+        wait_on: Option<&SyncToken>,
+    ) -> Result<Option<SyncToken>> {
+        if params.num_elements == 0 {
+            return Ok(Some(SyncToken::Immediate));
+        }
+        let elem_size = params.dtype.elem_size() as u64;
+        if !params.dst_offset.is_multiple_of(elem_size)
+            || !params.src_offset.is_multiple_of(elem_size)
+        {
+            return Ok(None);
+        }
+        let Some(pipeline) = self.get_or_create_reduce_pipeline(params.dtype, params.op)? else {
+            return Ok(None);
+        };
+        let Some(compute) = self.compute.as_ref() else {
+            return Ok(None);
+        };
+
+        let byte_len = (params.num_elements as u64) * elem_size;
+        let (dst_buf, src_buf) = {
+            let guard = self.state.lock().unwrap();
+            let d = guard.buffers.get(&params.dst).ok_or_else(|| {
+                Up2pError::InvalidArgument(format!("unknown dst buffer {:?}", params.dst))
+            })?;
+            let s = guard.buffers.get(&params.src).ok_or_else(|| {
+                Up2pError::InvalidArgument(format!("unknown src buffer {:?}", params.src))
+            })?;
+            if params.dst_offset.saturating_add(byte_len) > d.size_bytes
+                || params.src_offset.saturating_add(byte_len) > s.size_bytes
+            {
+                return Err(Up2pError::InvalidArgument(
+                    "reduce_in_place range out of bounds".to_string(),
+                ));
+            }
+            (d.buffer, s.buffer)
+        };
+
+        let Ok(dst_elem_off) = u32::try_from(params.dst_offset / elem_size) else {
+            return Ok(None);
+        };
+        let Ok(src_elem_off) = u32::try_from(params.src_offset / elem_size) else {
+            return Ok(None);
+        };
+        let Ok(count) = u32::try_from(params.num_elements) else {
+            return Ok(None);
+        };
+        let push_consts: [u32; 3] = [dst_elem_off, src_elem_off, count];
+        let groups = count.div_ceil(WORKGROUP_SIZE_X);
+
+        let token = self.submit_cmd_sync(
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            wait_on,
+            true,
+            |cmd| unsafe {
+                let dst_info = VkDescriptorBufferInfo {
+                    buffer: dst_buf,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                };
+                let src_info = VkDescriptorBufferInfo {
+                    buffer: src_buf,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                };
+                let writes = [
+                    VkWriteDescriptorSet {
+                        sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        pNext: ptr::null(),
+                        dstSet: compute.desc_set,
+                        dstBinding: 0,
+                        dstArrayElement: 0,
+                        descriptorCount: 1,
+                        descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        pImageInfo: ptr::null(),
+                        pBufferInfo: &dst_info,
+                        pTexelBufferView: ptr::null(),
+                    },
+                    VkWriteDescriptorSet {
+                        sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        pNext: ptr::null(),
+                        dstSet: compute.desc_set,
+                        dstBinding: 1,
+                        dstArrayElement: 0,
+                        descriptorCount: 1,
+                        descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        pImageInfo: ptr::null(),
+                        pBufferInfo: &src_info,
+                        pTexelBufferView: ptr::null(),
+                    },
+                ];
+                (self.fns.update_descriptor_sets)(self.device, 2, writes.as_ptr(), 0, ptr::null());
+                (self.fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+                (self.fns.cmd_bind_descriptor_sets)(
+                    cmd,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    compute.pipeline_layout,
+                    0,
+                    1,
+                    &compute.desc_set,
+                    0,
+                    ptr::null(),
+                );
+                (self.fns.cmd_push_constants)(
+                    cmd,
+                    compute.pipeline_layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    std::mem::size_of_val(&push_consts) as u32,
+                    push_consts.as_ptr().cast(),
+                );
+                (self.fns.cmd_dispatch)(cmd, groups, 1, 1);
+            },
+        )?;
+        Ok(Some(token))
+    }
+
     fn synchronize(&self) -> Result<()> {
         let _qguard = self.queue_lock.lock().unwrap();
         let rc = unsafe { (self.fns.queue_wait_idle)(self.queue) };
@@ -1286,7 +1568,10 @@ fn enumerate_device_extensions(
         .collect())
 }
 
-fn pick_transfer_queue_family(inst: &VulkanInstance, pdev: VkPhysicalDevice) -> Result<u32> {
+fn pick_compute_transfer_queue_family(
+    inst: &VulkanInstance,
+    pdev: VkPhysicalDevice,
+) -> Result<(u32, bool)> {
     let mut count: u32 = 0;
     unsafe {
         (inst.get_physical_device_queue_family_properties)(pdev, &mut count, ptr::null_mut());
@@ -1301,26 +1586,141 @@ fn pick_transfer_queue_family(inst: &VulkanInstance, pdev: VkPhysicalDevice) -> 
         (inst.get_physical_device_queue_family_properties)(pdev, &mut count, qprops.as_mut_ptr());
     }
 
-    // Prefer a dedicated TRANSFER/DMA engine queue (TRANSFER without GRAPHICS/COMPUTE).
+    // Prefer a dedicated async-compute queue (COMPUTE without GRAPHICS; spec guarantees TRANSFER).
     if let Some((idx, _)) = qprops.iter().enumerate().find(|(_, q)| {
         q.queueCount > 0
-            && (q.queueFlags & VK_QUEUE_TRANSFER_BIT) != 0
-            && (q.queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0
+            && (q.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0
+            && (q.queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0
     }) {
-        return Ok(idx as u32);
+        return Ok((idx as u32, true));
     }
-    // Otherwise any queue supporting TRANSFER, COMPUTE, or GRAPHICS (Vulkan spec guarantees transfer).
+    // Next: any COMPUTE-capable queue (supports both DMA copy and GPU-resident compute reductions).
+    if let Some((idx, _)) = qprops
+        .iter()
+        .enumerate()
+        .find(|(_, q)| q.queueCount > 0 && (q.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0)
+    {
+        return Ok((idx as u32, true));
+    }
+    // Fallback: transfer-only queue (host-staged reduction fallback).
     if let Some((idx, _)) = qprops.iter().enumerate().find(|(_, q)| {
-        q.queueCount > 0
-            && (q.queueFlags
-                & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT))
-                != 0
+        q.queueCount > 0 && (q.queueFlags & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT)) != 0
     }) {
-        return Ok(idx as u32);
+        return Ok((idx as u32, false));
     }
     Err(Up2pError::Backend(
-        "no transfer-capable Vulkan queue family".to_string(),
+        "no compute/transfer-capable Vulkan queue family".to_string(),
     ))
+}
+
+fn init_compute_resources(device: VkDevice, fns: &DeviceFns) -> Result<ComputeResources> {
+    let bindings = [
+        VkDescriptorSetLayoutBinding {
+            binding: 0,
+            descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount: 1,
+            stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+            pImmutableSamplers: ptr::null(),
+        },
+        VkDescriptorSetLayoutBinding {
+            binding: 1,
+            descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount: 1,
+            stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+            pImmutableSamplers: ptr::null(),
+        },
+    ];
+    let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+        sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        pNext: ptr::null(),
+        flags: 0,
+        bindingCount: bindings.len() as u32,
+        pBindings: bindings.as_ptr(),
+    };
+    let mut desc_set_layout: VkDescriptorSetLayout = 0;
+    let rc = unsafe {
+        (fns.create_descriptor_set_layout)(device, &dsl_ci, ptr::null(), &mut desc_set_layout)
+    };
+    if rc != VK_SUCCESS {
+        return Err(Up2pError::Backend(format!(
+            "vkCreateDescriptorSetLayout failed ({rc})"
+        )));
+    }
+
+    let pc_range = VkPushConstantRange {
+        stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+        offset: 0,
+        size: 12,
+    };
+    let pl_ci = VkPipelineLayoutCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        pNext: ptr::null(),
+        flags: 0,
+        setLayoutCount: 1,
+        pSetLayouts: &desc_set_layout,
+        pushConstantRangeCount: 1,
+        pPushConstantRanges: &pc_range,
+    };
+    let mut pipeline_layout: VkPipelineLayout = 0;
+    let rc =
+        unsafe { (fns.create_pipeline_layout)(device, &pl_ci, ptr::null(), &mut pipeline_layout) };
+    if rc != VK_SUCCESS {
+        unsafe { (fns.destroy_descriptor_set_layout)(device, desc_set_layout, ptr::null()) };
+        return Err(Up2pError::Backend(format!(
+            "vkCreatePipelineLayout failed ({rc})"
+        )));
+    }
+
+    let pool_size = VkDescriptorPoolSize {
+        ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        descriptorCount: 2,
+    };
+    let dp_ci = VkDescriptorPoolCreateInfo {
+        sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        pNext: ptr::null(),
+        flags: 0,
+        maxSets: 1,
+        poolSizeCount: 1,
+        pPoolSizes: &pool_size,
+    };
+    let mut desc_pool: VkDescriptorPool = 0;
+    let rc = unsafe { (fns.create_descriptor_pool)(device, &dp_ci, ptr::null(), &mut desc_pool) };
+    if rc != VK_SUCCESS {
+        unsafe {
+            (fns.destroy_pipeline_layout)(device, pipeline_layout, ptr::null());
+            (fns.destroy_descriptor_set_layout)(device, desc_set_layout, ptr::null());
+        }
+        return Err(Up2pError::Backend(format!(
+            "vkCreateDescriptorPool failed ({rc})"
+        )));
+    }
+
+    let ds_ai = VkDescriptorSetAllocateInfo {
+        sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        pNext: ptr::null(),
+        descriptorPool: desc_pool,
+        descriptorSetCount: 1,
+        pSetLayouts: &desc_set_layout,
+    };
+    let mut desc_set: VkDescriptorSet = 0;
+    let rc = unsafe { (fns.allocate_descriptor_sets)(device, &ds_ai, &mut desc_set) };
+    if rc != VK_SUCCESS {
+        unsafe {
+            (fns.destroy_descriptor_pool)(device, desc_pool, ptr::null());
+            (fns.destroy_pipeline_layout)(device, pipeline_layout, ptr::null());
+            (fns.destroy_descriptor_set_layout)(device, desc_set_layout, ptr::null());
+        }
+        return Err(Up2pError::Backend(format!(
+            "vkAllocateDescriptorSets failed ({rc})"
+        )));
+    }
+
+    Ok(ComputeResources {
+        desc_set_layout,
+        pipeline_layout,
+        desc_pool,
+        desc_set,
+    })
 }
 
 fn load_device_fns(
@@ -1384,5 +1784,21 @@ fn load_device_fns(
         } else {
             None
         },
+        create_shader_module: load_dev!("vkCreateShaderModule"),
+        destroy_shader_module: load_dev!("vkDestroyShaderModule"),
+        create_descriptor_set_layout: load_dev!("vkCreateDescriptorSetLayout"),
+        destroy_descriptor_set_layout: load_dev!("vkDestroyDescriptorSetLayout"),
+        create_pipeline_layout: load_dev!("vkCreatePipelineLayout"),
+        destroy_pipeline_layout: load_dev!("vkDestroyPipelineLayout"),
+        create_compute_pipelines: load_dev!("vkCreateComputePipelines"),
+        destroy_pipeline: load_dev!("vkDestroyPipeline"),
+        create_descriptor_pool: load_dev!("vkCreateDescriptorPool"),
+        destroy_descriptor_pool: load_dev!("vkDestroyDescriptorPool"),
+        allocate_descriptor_sets: load_dev!("vkAllocateDescriptorSets"),
+        update_descriptor_sets: load_dev!("vkUpdateDescriptorSets"),
+        cmd_bind_pipeline: load_dev!("vkCmdBindPipeline"),
+        cmd_bind_descriptor_sets: load_dev!("vkCmdBindDescriptorSets"),
+        cmd_push_constants: load_dev!("vkCmdPushConstants"),
+        cmd_dispatch: load_dev!("vkCmdDispatch"),
     })
 }

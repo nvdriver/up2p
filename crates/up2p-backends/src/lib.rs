@@ -1,12 +1,17 @@
 //! `up2p-backends`: Vendor runtime adapters and hardware availability probes.
 
+#[cfg(feature = "cuda")]
 pub mod cuda;
+#[cfg(feature = "cuda")]
+mod cuda_ffi;
 pub mod level_zero;
 #[cfg(feature = "mock")]
 pub mod mock;
 pub mod rocm;
 #[cfg(feature = "vulkan")]
 mod vk_ffi;
+#[cfg(feature = "vulkan")]
+mod vk_spirv;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
@@ -28,11 +33,9 @@ pub fn probe_all(topo: &SystemTopology) -> Vec<BackendProbe> {
     let mut probes = Vec::new();
     #[cfg(feature = "vulkan")]
     probes.push(vulkan::probe(topo));
-    probes.extend([
-        cuda::probe(topo),
-        rocm::probe(topo),
-        level_zero::probe(topo),
-    ]);
+    #[cfg(feature = "cuda")]
+    probes.push(cuda::probe(topo));
+    probes.extend([rocm::probe(topo), level_zero::probe(topo)]);
 
     #[cfg(feature = "mock")]
     probes.push(BackendProbe {

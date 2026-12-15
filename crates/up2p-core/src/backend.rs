@@ -78,6 +78,46 @@ impl ExportedMemory {
     }
 }
 
+/// Element scalar type for GPU-resident and fallback reduction collectives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataType {
+    F32,
+    F64,
+    I32,
+    U8,
+}
+
+impl DataType {
+    pub fn elem_size(self) -> usize {
+        match self {
+            Self::F32 | Self::I32 => 4,
+            Self::F64 => 8,
+            Self::U8 => 1,
+        }
+    }
+}
+
+/// Element-wise reduction operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReduceOp {
+    Sum,
+    Min,
+    Max,
+}
+
+/// Parameters for an in-place GPU-resident reduction:
+/// `dst[dst_offset..] = op(dst[dst_offset..], src[src_offset..])`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReduceParams {
+    pub dst: BufferId,
+    pub dst_offset: u64,
+    pub src: BufferId,
+    pub src_offset: u64,
+    pub num_elements: usize,
+    pub dtype: DataType,
+    pub op: ReduceOp,
+}
+
 /// Cross-device synchronization token.
 #[derive(Debug)]
 pub enum SyncToken {
@@ -134,6 +174,20 @@ pub trait GpuDevice: Send + Sync {
         len: u64,
         wait_on: Option<&SyncToken>,
     ) -> Result<SyncToken>;
+
+    /// Performs an in-place GPU-resident element-wise reduction on local VRAM buffers:
+    /// `dst[dst_offset..] = op(dst[dst_offset..], src[src_offset..])`.
+    ///
+    /// Returns `Ok(Some(token))` when executed natively on the GPU (zero host round-trips),
+    /// or `Ok(None)` when this backend/dtype has no native GPU reduction kernel and the
+    /// caller should fall back to host-staged reduction.
+    fn reduce_in_place(
+        &self,
+        _params: ReduceParams,
+        _wait_on: Option<&SyncToken>,
+    ) -> Result<Option<SyncToken>> {
+        Ok(None)
+    }
 
     /// Waits for all pending transfers on this device to complete.
     fn synchronize(&self) -> Result<()>;

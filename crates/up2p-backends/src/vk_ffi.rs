@@ -27,6 +27,16 @@ pub type VkImage = u64;
 pub type VkDeviceMemory = u64;
 pub type VkFence = u64;
 pub type VkSemaphore = u64;
+pub type VkShaderModule = u64;
+pub type VkDescriptorSetLayout = u64;
+pub type VkPipelineLayout = u64;
+pub type VkPipeline = u64;
+pub type VkPipelineCache = u64;
+pub type VkDescriptorPool = u64;
+pub type VkDescriptorSet = u64;
+pub type VkSampler = u64;
+pub type VkImageView = u64;
+pub type VkBufferView = u64;
 
 pub const VK_SUCCESS: VkResult = 0;
 pub const VK_FALSE: VkBool32 = 0;
@@ -44,6 +54,14 @@ pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: VkStructureType = 5;
 pub const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: VkStructureType = 8;
 pub const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: VkStructureType = 9;
 pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: VkStructureType = 12;
+pub const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: VkStructureType = 16;
+pub const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: VkStructureType = 18;
+pub const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: VkStructureType = 29;
+pub const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: VkStructureType = 30;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: VkStructureType = 32;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: VkStructureType = 33;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: VkStructureType = 34;
+pub const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: VkStructureType = 35;
 pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: VkStructureType = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: VkStructureType = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: VkStructureType = 42;
@@ -88,8 +106,13 @@ pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x02;
 pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0;
 pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x01;
 
-// Pipeline stage flags
+// Pipeline stage & compute constants
+pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0800;
 pub const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x1000;
+pub const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0020;
+pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: i32 = 7;
+pub const VK_PIPELINE_BIND_POINT_COMPUTE: i32 = 1;
+pub const VK_WHOLE_SIZE: VkDeviceSize = u64::MAX;
 
 // External memory & semaphore handle types
 pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: VkFlags = 0x0200;
@@ -393,6 +416,119 @@ pub struct VkImportSemaphoreFdInfoKHR {
     pub fd: i32,
 }
 
+#[repr(C)]
+pub struct VkShaderModuleCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub codeSize: usize,
+    pub pCode: *const u32,
+}
+
+#[repr(C)]
+pub struct VkDescriptorSetLayoutBinding {
+    pub binding: u32,
+    pub descriptorType: i32,
+    pub descriptorCount: u32,
+    pub stageFlags: VkFlags,
+    pub pImmutableSamplers: *const VkSampler,
+}
+
+#[repr(C)]
+pub struct VkDescriptorSetLayoutCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub bindingCount: u32,
+    pub pBindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+pub struct VkPushConstantRange {
+    pub stageFlags: VkFlags,
+    pub offset: u32,
+    pub size: u32,
+}
+
+#[repr(C)]
+pub struct VkPipelineLayoutCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub setLayoutCount: u32,
+    pub pSetLayouts: *const VkDescriptorSetLayout,
+    pub pushConstantRangeCount: u32,
+    pub pPushConstantRanges: *const VkPushConstantRange,
+}
+
+#[repr(C)]
+pub struct VkPipelineShaderStageCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub stage: VkFlags,
+    pub module: VkShaderModule,
+    pub pName: *const c_char,
+    pub pSpecializationInfo: *const c_void,
+}
+
+#[repr(C)]
+pub struct VkComputePipelineCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub stage: VkPipelineShaderStageCreateInfo,
+    pub layout: VkPipelineLayout,
+    pub basePipelineHandle: VkPipeline,
+    pub basePipelineIndex: i32,
+}
+
+#[repr(C)]
+pub struct VkDescriptorPoolSize {
+    pub ty: i32,
+    pub descriptorCount: u32,
+}
+
+#[repr(C)]
+pub struct VkDescriptorPoolCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub maxSets: u32,
+    pub poolSizeCount: u32,
+    pub pPoolSizes: *const VkDescriptorPoolSize,
+}
+
+#[repr(C)]
+pub struct VkDescriptorSetAllocateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub descriptorPool: VkDescriptorPool,
+    pub descriptorSetCount: u32,
+    pub pSetLayouts: *const VkDescriptorSetLayout,
+}
+
+#[repr(C)]
+pub struct VkDescriptorBufferInfo {
+    pub buffer: VkBuffer,
+    pub offset: VkDeviceSize,
+    pub range: VkDeviceSize,
+}
+
+#[repr(C)]
+pub struct VkWriteDescriptorSet {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub dstSet: VkDescriptorSet,
+    pub dstBinding: u32,
+    pub dstArrayElement: u32,
+    pub descriptorCount: u32,
+    pub descriptorType: i32,
+    pub pImageInfo: *const c_void,
+    pub pBufferInfo: *const VkDescriptorBufferInfo,
+    pub pTexelBufferView: *const VkBufferView,
+}
+
 pub type PFN_vkVoidFunction = unsafe extern "C" fn();
 pub type PFN_vkGetInstanceProcAddr =
     unsafe extern "C" fn(instance: VkInstance, pName: *const c_char) -> Option<PFN_vkVoidFunction>;
@@ -558,6 +694,98 @@ pub type PFN_vkImportSemaphoreFdKHR = unsafe extern "C" fn(
     device: VkDevice,
     pImportSemaphoreFdInfo: *const VkImportSemaphoreFdInfoKHR,
 ) -> VkResult;
+pub type PFN_vkCreateShaderModule = unsafe extern "C" fn(
+    device: VkDevice,
+    pCreateInfo: *const VkShaderModuleCreateInfo,
+    pAllocator: *const c_void,
+    pShaderModule: *mut VkShaderModule,
+) -> VkResult;
+pub type PFN_vkDestroyShaderModule =
+    unsafe extern "C" fn(device: VkDevice, shaderModule: VkShaderModule, pAllocator: *const c_void);
+pub type PFN_vkCreateDescriptorSetLayout = unsafe extern "C" fn(
+    device: VkDevice,
+    pCreateInfo: *const VkDescriptorSetLayoutCreateInfo,
+    pAllocator: *const c_void,
+    pSetLayout: *mut VkDescriptorSetLayout,
+) -> VkResult;
+pub type PFN_vkDestroyDescriptorSetLayout = unsafe extern "C" fn(
+    device: VkDevice,
+    descriptorSetLayout: VkDescriptorSetLayout,
+    pAllocator: *const c_void,
+);
+pub type PFN_vkCreatePipelineLayout = unsafe extern "C" fn(
+    device: VkDevice,
+    pCreateInfo: *const VkPipelineLayoutCreateInfo,
+    pAllocator: *const c_void,
+    pPipelineLayout: *mut VkPipelineLayout,
+) -> VkResult;
+pub type PFN_vkDestroyPipelineLayout = unsafe extern "C" fn(
+    device: VkDevice,
+    pipelineLayout: VkPipelineLayout,
+    pAllocator: *const c_void,
+);
+pub type PFN_vkCreateComputePipelines = unsafe extern "C" fn(
+    device: VkDevice,
+    pipelineCache: VkPipelineCache,
+    createInfoCount: u32,
+    pCreateInfos: *const VkComputePipelineCreateInfo,
+    pAllocator: *const c_void,
+    pPipelines: *mut VkPipeline,
+) -> VkResult;
+pub type PFN_vkDestroyPipeline =
+    unsafe extern "C" fn(device: VkDevice, pipeline: VkPipeline, pAllocator: *const c_void);
+pub type PFN_vkCreateDescriptorPool = unsafe extern "C" fn(
+    device: VkDevice,
+    pCreateInfo: *const VkDescriptorPoolCreateInfo,
+    pAllocator: *const c_void,
+    pDescriptorPool: *mut VkDescriptorPool,
+) -> VkResult;
+pub type PFN_vkDestroyDescriptorPool = unsafe extern "C" fn(
+    device: VkDevice,
+    descriptorPool: VkDescriptorPool,
+    pAllocator: *const c_void,
+);
+pub type PFN_vkAllocateDescriptorSets = unsafe extern "C" fn(
+    device: VkDevice,
+    pAllocateInfo: *const VkDescriptorSetAllocateInfo,
+    pDescriptorSets: *mut VkDescriptorSet,
+) -> VkResult;
+pub type PFN_vkUpdateDescriptorSets = unsafe extern "C" fn(
+    device: VkDevice,
+    descriptorWriteCount: u32,
+    pDescriptorWrites: *const VkWriteDescriptorSet,
+    descriptorCopyCount: u32,
+    pDescriptorCopies: *const c_void,
+);
+pub type PFN_vkCmdBindPipeline = unsafe extern "C" fn(
+    commandBuffer: VkCommandBuffer,
+    pipelineBindPoint: i32,
+    pipeline: VkPipeline,
+);
+pub type PFN_vkCmdBindDescriptorSets = unsafe extern "C" fn(
+    commandBuffer: VkCommandBuffer,
+    pipelineBindPoint: i32,
+    layout: VkPipelineLayout,
+    firstSet: u32,
+    descriptorSetCount: u32,
+    pDescriptorSets: *const VkDescriptorSet,
+    dynamicOffsetCount: u32,
+    pDynamicOffsets: *const u32,
+);
+pub type PFN_vkCmdPushConstants = unsafe extern "C" fn(
+    commandBuffer: VkCommandBuffer,
+    layout: VkPipelineLayout,
+    stageFlags: VkFlags,
+    offset: u32,
+    size: u32,
+    pValues: *const c_void,
+);
+pub type PFN_vkCmdDispatch = unsafe extern "C" fn(
+    commandBuffer: VkCommandBuffer,
+    groupCountX: u32,
+    groupCountY: u32,
+    groupCountZ: u32,
+);
 
 /// Dynamically loaded `libvulkan.so.1` handle.
 pub struct VulkanLibrary {
@@ -643,5 +871,17 @@ mod tests {
         assert_eq!(std::mem::size_of::<VkPhysicalDeviceProperties2>(), 840);
         assert_eq!(std::mem::size_of::<VkPhysicalDeviceMemoryProperties>(), 520);
         assert_eq!(std::mem::size_of::<VkMemoryFdPropertiesKHR>(), 24);
+        assert_eq!(std::mem::size_of::<VkShaderModuleCreateInfo>(), 40);
+        assert_eq!(std::mem::size_of::<VkDescriptorSetLayoutBinding>(), 24);
+        assert_eq!(std::mem::size_of::<VkDescriptorSetLayoutCreateInfo>(), 32);
+        assert_eq!(std::mem::size_of::<VkPushConstantRange>(), 12);
+        assert_eq!(std::mem::size_of::<VkPipelineLayoutCreateInfo>(), 48);
+        assert_eq!(std::mem::size_of::<VkPipelineShaderStageCreateInfo>(), 48);
+        assert_eq!(std::mem::size_of::<VkComputePipelineCreateInfo>(), 96);
+        assert_eq!(std::mem::size_of::<VkDescriptorPoolSize>(), 8);
+        assert_eq!(std::mem::size_of::<VkDescriptorPoolCreateInfo>(), 40);
+        assert_eq!(std::mem::size_of::<VkDescriptorSetAllocateInfo>(), 40);
+        assert_eq!(std::mem::size_of::<VkDescriptorBufferInfo>(), 24);
+        assert_eq!(std::mem::size_of::<VkWriteDescriptorSet>(), 64);
     }
 }

@@ -10,7 +10,7 @@ description = "Cross-vendor GPU backends (Vulkan, CUDA/nvdriver, ROCm, Level Zer
 up2p-core = { path = "../up2p-core" }
 
 [features]
-default = ["mock", "vulkan"]
+default = ["mock", "vulkan", "cuda"]
 mock = []
 vulkan = []
 cuda = []

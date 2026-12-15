@@ -14,8 +14,8 @@ pub mod sync;
 pub mod topology;
 
 pub use backend::{
-    BackendCapabilities, BackendKind, BufferId, ExportedMemory, GpuBackend, GpuDevice,
-    PeerMappingId, SyncToken,
+    BackendCapabilities, BackendKind, BufferId, DataType, ExportedMemory, GpuBackend, GpuDevice,
+    PeerMappingId, ReduceOp, ReduceParams, SyncToken,
 };
 pub use dmabuf::{DmaBufAccess, DmaBufFd};
 pub use error::{Result, Up2pError};

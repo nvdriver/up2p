@@ -7,34 +7,10 @@
 
 use std::sync::Arc;
 
-use up2p_core::{BufferId, ExportedMemory, GpuDevice, PeerMappingId, Result, SyncToken, Up2pError};
-
-/// Element scalar type for reduction collectives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataType {
-    F32,
-    F64,
-    I32,
-    U8,
-}
-
-impl DataType {
-    pub fn elem_size(self) -> usize {
-        match self {
-            Self::F32 | Self::I32 => 4,
-            Self::F64 => 8,
-            Self::U8 => 1,
-        }
-    }
-}
-
-/// Element-wise reduction operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReduceOp {
-    Sum,
-    Min,
-    Max,
-}
+use up2p_core::{
+    BufferId, ExportedMemory, GpuDevice, PeerMappingId, ReduceParams, Result, SyncToken, Up2pError,
+};
+pub use up2p_core::{DataType, ReduceOp};
 
 /// A `(rank, buffer, byte_offset)` endpoint for point-to-point transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,12 +226,15 @@ impl Communicator {
         let scratch_ring = RingPeerMappings::attach(&self.devices, scratch_bufs)?;
         let dst_ring = RingPeerMappings::attach(&self.devices, bufs)?;
 
-        let mut incoming_host = vec![0u8; num_elements.div_ceil(n) * elem_size];
-        let mut local_host = vec![0u8; num_elements.div_ceil(n) * elem_size];
+        let mut incoming_host: Vec<u8> = Vec::new();
+        let mut local_host: Vec<u8> = Vec::new();
+        let mut ready_tokens: Vec<Option<SyncToken>> = (0..n).map(|_| None).collect();
 
         // Phase 1: Ring ReduceScatter (N - 1 steps).
         // After step (N - 2), rank `r` holds the fully reduced chunk `(r + 1) % n`.
         for step in 0..(n - 1) {
+            let mut transfer_tokens: Vec<Option<SyncToken>> = (0..n).map(|_| None).collect();
+
             for (sender, &src_buf) in bufs.iter().enumerate() {
                 let chunk_idx = (sender + n - step) % n;
                 let (elem_off, elem_len) = partition_range(chunk_idx, num_elements, n);
@@ -264,7 +243,7 @@ impl Communicator {
                 }
                 let byte_off = (elem_off * elem_size) as u64;
                 let byte_len = (elem_len * elem_size) as u64;
-                chunked_copy_to_peer(
+                let tok = chunked_copy_to_peer(
                     self.devices[sender].as_ref(),
                     src_buf,
                     byte_off,
@@ -272,14 +251,14 @@ impl Communicator {
                     0,
                     byte_len,
                     self.chunk_bytes,
-                    None,
+                    ready_tokens[sender].take(),
                 )?;
-            }
-            for dev in &self.devices {
-                dev.synchronize()?;
+                let receiver = (sender + 1) % n;
+                transfer_tokens[receiver] = Some(tok);
             }
 
-            // Each receiver reduces its scratch buffer into its own chunk.
+            // Each receiver reduces its incoming scratch buffer into its own chunk in VRAM
+            // (zero host round-trips when the backend implements `reduce_in_place`).
             for sender in 0..n {
                 let receiver = (sender + 1) % n;
                 let chunk_idx = (sender + n - step) % n;
@@ -291,21 +270,49 @@ impl Communicator {
                 let byte_len = elem_len * elem_size;
                 let recv_dev = &self.devices[receiver];
 
-                recv_dev.read_host(scratch_bufs[receiver], 0, &mut incoming_host[..byte_len])?;
-                recv_dev.read_host(bufs[receiver], byte_off, &mut local_host[..byte_len])?;
-                reduce_in_place(
-                    &mut local_host[..byte_len],
-                    &incoming_host[..byte_len],
+                let params = ReduceParams {
+                    dst: bufs[receiver],
+                    dst_offset: byte_off,
+                    src: scratch_bufs[receiver],
+                    src_offset: 0,
+                    num_elements: elem_len,
                     dtype,
                     op,
-                );
-                recv_dev.write_host(bufs[receiver], byte_off, &local_host[..byte_len])?;
+                };
+                if let Some(tok) =
+                    recv_dev.reduce_in_place(params, transfer_tokens[receiver].as_ref())?
+                {
+                    ready_tokens[receiver] = Some(tok);
+                } else {
+                    // Fallback: synchronize sender + receiver and reduce via host staging.
+                    self.devices[sender].synchronize()?;
+                    recv_dev.synchronize()?;
+                    if incoming_host.len() < byte_len {
+                        incoming_host.resize(byte_len, 0);
+                        local_host.resize(byte_len, 0);
+                    }
+                    recv_dev.read_host(
+                        scratch_bufs[receiver],
+                        0,
+                        &mut incoming_host[..byte_len],
+                    )?;
+                    recv_dev.read_host(bufs[receiver], byte_off, &mut local_host[..byte_len])?;
+                    reduce_in_place_host(
+                        &mut local_host[..byte_len],
+                        &incoming_host[..byte_len],
+                        dtype,
+                        op,
+                    );
+                    recv_dev.write_host(bufs[receiver], byte_off, &local_host[..byte_len])?;
+                    ready_tokens[receiver] = Some(SyncToken::Immediate);
+                }
             }
         }
 
-        // Phase 2: Ring AllGather (N - 1 steps).
+        // Phase 2: Ring AllGather (N - 1 steps), pipelining SyncTokens along the ring.
         // Rank `r` starts holding fully reduced chunk `(r + 1) % n`.
         for step in 0..(n - 1) {
+            let mut next_tokens: Vec<Option<SyncToken>> = (0..n).map(|_| None).collect();
             for (sender, &src_buf) in bufs.iter().enumerate() {
                 let chunk_idx = (sender + 1 + n - step) % n;
                 let (elem_off, elem_len) = partition_range(chunk_idx, num_elements, n);
@@ -314,7 +321,7 @@ impl Communicator {
                 }
                 let byte_off = (elem_off * elem_size) as u64;
                 let byte_len = (elem_len * elem_size) as u64;
-                chunked_copy_to_peer(
+                let tok = chunked_copy_to_peer(
                     self.devices[sender].as_ref(),
                     src_buf,
                     byte_off,
@@ -322,12 +329,16 @@ impl Communicator {
                     byte_off,
                     byte_len,
                     self.chunk_bytes,
-                    None,
+                    ready_tokens[sender].take(),
                 )?;
+                let receiver = (sender + 1) % n;
+                next_tokens[receiver] = Some(tok);
             }
-            for dev in &self.devices {
-                dev.synchronize()?;
-            }
+            ready_tokens = next_tokens;
+        }
+
+        for dev in &self.devices {
+            dev.synchronize()?;
         }
 
         scratch_ring.detach()?;
@@ -436,7 +447,7 @@ pub fn partition_range(chunk_idx: usize, total: usize, n: usize) -> (usize, usiz
     (start, len)
 }
 
-fn reduce_in_place(dst: &mut [u8], src: &[u8], dtype: DataType, op: ReduceOp) {
+fn reduce_in_place_host(dst: &mut [u8], src: &[u8], dtype: DataType, op: ReduceOp) {
     match dtype {
         DataType::F32 => {
             let (dst_chunks, _) = dst.as_chunks_mut::<4>();
@@ -530,6 +541,7 @@ mod tests {
             .unwrap();
 
         assert!(backend.fabric().p2p_write_count() > 0);
+        assert!(backend.fabric().gpu_reduce_count() > 0);
         // Verify all 3 vendors hold the exact same globally reduced tensor:
         // (i + 10) + (i + 20) + (i + 30) = 3*i + 60
         for (dev, &buf) in devices.iter().zip(bufs.iter()) {

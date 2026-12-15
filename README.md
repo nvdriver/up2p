@@ -38,7 +38,10 @@ cargo test --workspace
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design RFC, including:
 
 - **Phase 1 (Implemented):** `up2p-core` PCIe/BAR/ReBAR/IOMMU/NUMA/ACS discovery, transfer planner, Linux `dma-buf` + `sync_file` uAPI wrappers, multi-vendor Ring collectives, `mock` fabric, and `up2p` CLI.
-- **Phase 2 (In Progress):** Cross-vendor **Vulkan** (`VK_EXT_external_memory_dma_buf` + `VK_KHR_external_semaphore_fd` via zero-dependency dynamic `libvulkan.so.1` loader) **implemented** (`up2p bench --vulkan`); native `nvdriver` / CUDA, AMD `amdgpu` / ROCm, and Intel `xe` / Level Zero backends next.
+- **Phase 2 (In Progress):**
+  - Cross-vendor **Vulkan** (`VK_EXT_external_memory_dma_buf` + `VK_KHR_external_semaphore_fd` + embedded clean-room **SPIR-V 1.0 compute shaders** for 100% GPU-resident Ring AllReduce) **implemented** (`up2p bench --vulkan`).
+  - Native **CUDA / `nvdriver`** (`libcuda.so.1` + `NV_RS_UVM_EXPORT_DMABUF` + `cuMemGetHandleForAddressRange`) **implemented** (`up2p bench --cuda`).
+  - Native AMD `amdgpu` / ROCm and Intel `xe` / Level Zero backends next.
 - **Phase 3:** Framework adapters — PyTorch `c10d::Backend` (`ProcessGroup`) plugin and `llama.cpp` / GGML cross-backend tensor copy hook.
 
 ## Companion Kernel Work (`nvdriver`)
