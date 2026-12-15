@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use up2p_backends::mock::MockBackend;
+use up2p_backends::vulkan::VulkanBackend;
 use up2p_collectives::{Communicator, DataType, ReduceOp};
 use up2p_core::{GpuBackend, SystemTopology, TransferPlan};
 
@@ -50,8 +51,9 @@ COMMANDS:
     plan                  Compute pairwise P2P transfer modes, chunk sizes, and optimal ring order
     backends              Probe available Vulkan, CUDA/nvdriver, ROCm, Level Zero, and Mock backends
     bench [OPTIONS]       Run cross-vendor Ring AllReduce benchmark
-        --mock            Use the in-memory multi-vendor simulated fabric (default in Phase 1)
-        --gpus <N>        Number of simulated GPUs (default: 3 -> NVIDIA + AMD + Intel)
+        --mock            Use the in-memory multi-vendor simulated fabric (default)
+        --vulkan          Use live Vulkan VK_EXT_external_memory_dma_buf + SYNC_FD GPUs
+        --gpus <N>        Number of simulated GPUs in --mock mode (default: 3)
         --bytes <SIZE>    Tensor size in bytes (default: 4194304 = 4 MiB)
         --iters <N>       Benchmark iterations (default: 10)
     help                  Show this message"
@@ -215,6 +217,7 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--mock" => use_mock = true,
+            "--vulkan" => use_mock = false,
             "--gpus" => {
                 i += 1;
                 gpus = args
@@ -260,13 +263,7 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
         i += 1;
     }
 
-    if !use_mock {
-        return Err(up2p_core::Up2pError::Unsupported(
-            "Hardware backends (Vulkan/CUDA/ROCm/Level Zero) are scheduled for Phase 2; pass --mock."
-                .to_string(),
-        ));
-    }
-    if gpus == 0 || bytes < 4 || iters == 0 {
+    if bytes < 4 || iters == 0 || (use_mock && gpus == 0) {
         return Err(up2p_core::Up2pError::InvalidArgument(
             "--gpus >= 1, --bytes >= 4, --iters >= 1 required".to_string(),
         ));
@@ -274,6 +271,10 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
 
     let num_elems = bytes / 4;
     let aligned_bytes = (num_elems * 4) as u64;
+
+    if !use_mock {
+        return run_vulkan_bench(num_elems, aligned_bytes, iters);
+    }
 
     let backend = MockBackend::heterogeneous(gpus);
     let devices = backend.discover_devices()?;
@@ -342,6 +343,111 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
         format_bytes(backend.fabric().p2p_bytes_transferred())
     );
 
+    Ok(())
+}
+
+fn run_vulkan_bench(num_elems: usize, aligned_bytes: u64, iters: usize) -> up2p_core::Result<()> {
+    let backend = VulkanBackend::new()?;
+    let devices = backend.discover_devices()?;
+    if devices.is_empty() {
+        return Err(up2p_core::Up2pError::Unsupported(
+            "No Vulkan GPUs advertising VK_EXT_external_memory_dma_buf found.".to_string(),
+        ));
+    }
+
+    let gpus = devices.len();
+    let comm = Communicator::new(devices.clone())?;
+    let mut bufs = Vec::with_capacity(gpus);
+    for (rank, dev) in devices.iter().enumerate() {
+        let buf = dev.alloc_vram(aligned_bytes)?;
+        let val = ((rank + 1) as f32).to_le_bytes();
+        let mut init = Vec::with_capacity(aligned_bytes as usize);
+        for _ in 0..num_elems {
+            init.extend_from_slice(&val);
+        }
+        dev.write_host(buf, 0, &init)?;
+        bufs.push(buf);
+    }
+
+    let vendors: Vec<String> = devices
+        .iter()
+        .map(|d| format!("{}({})", d.info().vendor, d.info().bdf))
+        .collect();
+
+    if gpus == 1 {
+        // Single-GPU smoke: verify real dma-buf export -> peer import -> posted copy + readback.
+        let dst = devices[0].alloc_vram(aligned_bytes)?;
+        let exported = devices[0].export_buffer(dst)?;
+        let peer_map = devices[0].import_peer_buffer(&exported)?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = devices[0].copy_to_peer(bufs[0], 0, peer_map, 0, aligned_bytes, None)?;
+        }
+        devices[0].synchronize()?;
+        let elapsed = t0.elapsed();
+
+        let mut check = vec![0u8; aligned_bytes as usize];
+        devices[0].read_host(dst, 0, &mut check)?;
+        let expected = 1.0f32.to_le_bytes();
+        let verified = check.as_chunks::<4>().0.iter().all(|c| *c == expected);
+
+        devices[0].unmap_peer_buffer(peer_map)?;
+        devices[0].free_vram(dst)?;
+        devices[0].free_vram(bufs[0])?;
+
+        if !verified {
+            return Err(up2p_core::Up2pError::Backend(
+                "Vulkan dma-buf loopback verification mismatch".to_string(),
+            ));
+        }
+
+        let secs = elapsed.as_secs_f64().max(1e-9);
+        let bw = (aligned_bytes as f64 * iters as f64) / secs / 1e9;
+        println!("up2p Vulkan dma-buf Self-Loopback Benchmark (1 GPU)");
+        println!("  Device     : {}", vendors[0]);
+        println!("  Buffer     : {}", format_bytes(aligned_bytes));
+        println!("  Iterations : {iters}");
+        println!(
+            "  Elapsed    : {:.2} ms ({:.2} ms/iter)",
+            secs * 1e3,
+            secs * 1e3 / iters as f64
+        );
+        println!("  Bandwidth  : {:.2} GB/s", bw);
+        println!("  Verify     : PASS (byte-exact)");
+        return Ok(());
+    }
+
+    // Multi-GPU Ring AllReduce over live Vulkan dma-buf P2P.
+    comm.all_reduce(&bufs, num_elems, DataType::F32, ReduceOp::Sum)?;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        comm.all_reduce(&bufs, num_elems, DataType::F32, ReduceOp::Sum)?;
+    }
+    let elapsed = t0.elapsed();
+
+    for (dev, &buf) in devices.iter().zip(bufs.iter()) {
+        let _ = dev.free_vram(buf);
+    }
+
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    let alg_bw = (aligned_bytes as f64 * iters as f64) / secs / 1e9;
+    let bus_bw = alg_bw * (2.0 * (gpus as f64 - 1.0) / (gpus as f64));
+
+    println!("up2p Ring AllReduce Benchmark (Vulkan dma-buf P2P)");
+    println!("  Ring       : {}", vendors.join(" -> "));
+    println!(
+        "  Tensor     : {} ({} f32 elements)",
+        format_bytes(aligned_bytes),
+        num_elems
+    );
+    println!("  Iterations : {iters}");
+    println!(
+        "  Elapsed    : {:.2} ms ({:.2} ms/iter)",
+        secs * 1e3,
+        secs * 1e3 / iters as f64
+    );
+    println!("  AlgBW      : {:.2} GB/s", alg_bw);
+    println!("  BusBW      : {:.2} GB/s", bus_bw);
     Ok(())
 }
 

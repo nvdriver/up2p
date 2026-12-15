@@ -5,6 +5,9 @@ pub mod level_zero;
 #[cfg(feature = "mock")]
 pub mod mock;
 pub mod rocm;
+#[cfg(feature = "vulkan")]
+mod vk_ffi;
+#[cfg(feature = "vulkan")]
 pub mod vulkan;
 
 use up2p_core::{BackendCapabilities, BackendKind, SystemTopology};
@@ -22,12 +25,14 @@ pub struct BackendProbe {
 
 /// Probes all known backends against a discovered [`SystemTopology`].
 pub fn probe_all(topo: &SystemTopology) -> Vec<BackendProbe> {
-    let mut probes = vec![
-        vulkan::probe(topo),
+    let mut probes = Vec::new();
+    #[cfg(feature = "vulkan")]
+    probes.push(vulkan::probe(topo));
+    probes.extend([
         cuda::probe(topo),
         rocm::probe(topo),
         level_zero::probe(topo),
-    ];
+    ]);
 
     #[cfg(feature = "mock")]
     probes.push(BackendProbe {
