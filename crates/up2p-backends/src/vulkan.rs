@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use up2p_core::{
     BackendCapabilities, BackendKind, BufferId, DataType, DmaBufFd, ExportedMemory, GpuBackend,
-    GpuDevice, GpuInfo, GpuVendor, PeerMappingId, ReduceOp, ReduceParams, Result, SyncFileFd,
-    SyncToken, SystemTopology, Up2pError,
+    GpuDevice, GpuInfo, GpuVendor, PeerMappingId, RebarCapability, ReduceOp, ReduceParams, Result,
+    SyncFileFd, SyncToken, SystemTopology, Up2pError,
 };
 
 use crate::vk_ffi::*;
@@ -273,7 +273,7 @@ impl GpuBackend for VulkanBackend {
                 format!("vulkan:{vk_idx}")
             };
 
-            let info = topo
+            let mut info = topo
                 .gpus
                 .iter()
                 .find(|g| g.bdf.eq_ignore_ascii_case(&bdf))
@@ -293,9 +293,14 @@ impl GpuBackend for VulkanBackend {
                     bars: Vec::new(),
                     vram_bar_bytes: 0,
                     rebar_enabled: false,
+                    rebar_capability: RebarCapability::UnknownPermissionDenied,
+                    is_integrated: dev_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
                     pci_root: "pci0000:00".to_string(),
                     upstream_bridges: Vec::new(),
                 });
+            if dev_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+                info.is_integrated = true;
+            }
 
             let dev = VulkanDevice::open(Arc::clone(&self.inst), pdev, info, has_sync_fd)?;
             out.push(Arc::new(dev));

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use up2p_core::{
     BackendCapabilities, BackendKind, BufferId, DataType, ExportedMemory, GpuBackend, GpuDevice,
-    GpuInfo, GpuVendor, PeerMappingId, ReduceOp, ReduceParams, Result, SyncToken, Up2pError,
+    GpuInfo, GpuVendor, PeerMappingId, RebarCapability, ReduceOp, ReduceParams, Result, SyncToken,
+    Up2pError,
 };
 
 #[derive(Default)]
@@ -434,6 +435,8 @@ impl MockBackend {
                     bars: Vec::new(),
                     vram_bar_bytes: 16 * 1024 * 1024 * 1024,
                     rebar_enabled: true,
+                    rebar_capability: RebarCapability::Present,
+                    is_integrated: false,
                     pci_root: "pci0000:00".to_string(),
                     upstream_bridges: vec!["0000:00:01.0".to_string(), "0000:01:00.0".to_string()],
                 }

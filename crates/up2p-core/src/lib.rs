@@ -22,5 +22,6 @@ pub use error::{Result, Up2pError};
 pub use planner::{PairTransferPlan, TransferPlan, TransportMode};
 pub use sync::{FenceInfo, SyncFileFd, SyncFileInfo};
 pub use topology::{
-    AcsState, GpuInfo, GpuVendor, PciBar, PciBridgeInfo, PcieProximity, SystemTopology,
+    AcsState, GpuInfo, GpuVendor, PciBar, PciBridgeInfo, PcieProximity, RebarCapability,
+    SystemTopology,
 };

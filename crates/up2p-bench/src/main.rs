@@ -10,7 +10,7 @@ use up2p_backends::mock::MockBackend;
 use up2p_backends::rocm::RocmBackend;
 use up2p_backends::vulkan::VulkanBackend;
 use up2p_collectives::{Communicator, DataType, ReduceOp};
-use up2p_core::{GpuBackend, ReduceParams, SystemTopology, TransferPlan};
+use up2p_core::{GpuBackend, RebarCapability, ReduceParams, SystemTopology, TransferPlan};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -62,6 +62,7 @@ COMMANDS:
         --gpus <N>        Number of simulated GPUs in --mock mode (default: 3)
         --bytes <SIZE>    Tensor size in bytes (default: 4194304 = 4 MiB)
         --iters <N>       Benchmark iterations (default: 10)
+        --include-igpu    Include integrated GPUs in --vulkan multi-GPU runs (skipped by default)
     help                  Show this message"
     );
 }
@@ -103,6 +104,15 @@ fn cmd_inspect(args: &[String]) -> up2p_core::Result<()> {
             _ => "-".to_string(),
         };
         let bar_str = format_bytes(g.vram_bar_bytes);
+        let rebar_str = if g.is_integrated {
+            "igpu"
+        } else if g.rebar_enabled {
+            "yes"
+        } else if g.rebar_capability == RebarCapability::Absent {
+            "n/a"
+        } else {
+            "no"
+        };
         println!(
             "{:<4} {:<13} {:<8} {:<12} {:<18} {:<14} {:<6} {:<7} {:<16}",
             g.index,
@@ -111,7 +121,7 @@ fn cmd_inspect(args: &[String]) -> up2p_core::Result<()> {
             g.driver.as_deref().unwrap_or("-"),
             link,
             bar_str,
-            if g.rebar_enabled { "yes" } else { "no" },
+            rebar_str,
             g.numa_node,
             g.render_node.as_deref().unwrap_or("-")
         );
@@ -123,6 +133,13 @@ fn cmd_inspect(args: &[String]) -> up2p_core::Result<()> {
             for j in (i + 1)..topo.gpus.len() {
                 let a = &topo.gpus[i];
                 let b = &topo.gpus[j];
+                if a.is_integrated || b.is_integrated {
+                    println!(
+                        "  GPU {} ({} {}) <-> GPU {} ({} {}): host memory [integrated GPU]",
+                        a.index, a.vendor, a.bdf, b.index, b.vendor, b.bdf
+                    );
+                    continue;
+                }
                 let prox = topo.proximity(a, b);
                 let blockers = topo.acs_blocking_bridges(a, b);
                 let acs_note = if blockers.is_empty() {
@@ -226,6 +243,7 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
     let mut gpus: usize = 3;
     let mut bytes: usize = 4 * 1024 * 1024;
     let mut iters: usize = 10;
+    let mut include_igpu = false;
     let mut mode = BenchMode::Mock;
 
     let mut i = 0;
@@ -236,6 +254,7 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
             "--cuda" => mode = BenchMode::Cuda,
             "--rocm" => mode = BenchMode::Rocm,
             "--level-zero" => mode = BenchMode::LevelZero,
+            "--include-igpu" => include_igpu = true,
             "--gpus" => {
                 i += 1;
                 gpus = args
@@ -291,7 +310,9 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
     let aligned_bytes = (num_elems * 4) as u64;
 
     match mode {
-        BenchMode::Vulkan => return run_vulkan_bench(num_elems, aligned_bytes, iters),
+        BenchMode::Vulkan => {
+            return run_vulkan_bench(num_elems, aligned_bytes, iters, include_igpu)
+        }
         BenchMode::Cuda => return run_cuda_bench(num_elems, aligned_bytes, iters),
         BenchMode::Rocm => {
             let backend = RocmBackend::new()?;
@@ -386,13 +407,33 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
     Ok(())
 }
 
-fn run_vulkan_bench(num_elems: usize, aligned_bytes: u64, iters: usize) -> up2p_core::Result<()> {
+fn run_vulkan_bench(
+    num_elems: usize,
+    aligned_bytes: u64,
+    iters: usize,
+    include_igpu: bool,
+) -> up2p_core::Result<()> {
     let backend = VulkanBackend::new()?;
-    let devices = backend.discover_devices()?;
+    let mut devices = backend.discover_devices()?;
     if devices.is_empty() {
         return Err(up2p_core::Up2pError::Unsupported(
             "No Vulkan GPUs advertising VK_EXT_external_memory_dma_buf found.".to_string(),
         ));
+    }
+
+    if !include_igpu && devices.iter().any(|d| !d.info().is_integrated) {
+        let skipped: Vec<String> = devices
+            .iter()
+            .filter(|d| d.info().is_integrated)
+            .map(|d| format!("{}({})", d.info().vendor, d.info().bdf))
+            .collect();
+        if !skipped.is_empty() {
+            println!(
+                "Skipping integrated GPU(s): {} (pass --include-igpu to include)",
+                skipped.join(", ")
+            );
+            devices.retain(|d| !d.info().is_integrated);
+        }
     }
 
     let gpus = devices.len();

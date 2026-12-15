@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::topology::{GpuInfo, GpuVendor, PcieProximity, SystemTopology};
+use crate::topology::{GpuInfo, GpuVendor, PcieProximity, RebarCapability, SystemTopology};
 
 /// Default chunk size (16 MiB) when streaming through a constrained 256 MiB BAR aperture.
 pub const DEFAULT_WINDOWED_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
@@ -70,14 +70,30 @@ impl TransferPlan {
         let mut system_advisories = Vec::new();
 
         for g in &topo.gpus {
-            if !g.rebar_enabled && g.vram_bar_bytes > 0 {
+            if g.is_integrated {
                 system_advisories.push(format!(
-                    "GPU {} ({} {}): BAR aperture is {} MiB — enable Resizable BAR in BIOS/driver for full-VRAM direct P2P.",
-                    g.index,
-                    g.vendor,
-                    g.bdf,
-                    g.vram_bar_bytes / (1024 * 1024)
+                    "GPU {} ({} {}): integrated GPU (shared system RAM); excluded from discrete PCIe P2P ring (uses host memory).",
+                    g.index, g.vendor, g.bdf
                 ));
+                continue;
+            }
+            if !g.rebar_enabled && g.vram_bar_bytes > 0 {
+                let bar_mib = g.vram_bar_bytes / (1024 * 1024);
+                let msg = match g.rebar_capability {
+                    RebarCapability::Present => format!(
+                        "GPU {} ({} {}): BAR aperture is {bar_mib} MiB (Physical Resizable BAR capability present) — enable Resizable BAR in BIOS/driver for full-VRAM direct P2P.",
+                        g.index, g.vendor, g.bdf
+                    ),
+                    RebarCapability::Absent => format!(
+                        "GPU {} ({} {}): BAR aperture is {bar_mib} MiB — Physical Resizable BAR capability absent on this GPU (windowed BAR P2P will be used).",
+                        g.index, g.vendor, g.bdf
+                    ),
+                    RebarCapability::UnknownPermissionDenied => format!(
+                        "GPU {} ({} {}): BAR aperture is {bar_mib} MiB (ReBAR capability unreadable without root) — if supported, enable Resizable BAR in BIOS/driver for full-VRAM direct P2P.",
+                        g.index, g.vendor, g.bdf
+                    ),
+                };
+                system_advisories.push(msg);
             }
             if g.vendor == GpuVendor::Intel && g.driver.as_deref() == Some("i915") {
                 system_advisories.push(format!(
@@ -152,7 +168,17 @@ fn plan_pair(topo: &SystemTopology, src: &GpuInfo, dst: &GpuInfo) -> PairTransfe
         (None, None) => 11.5,
     };
 
-    let (mode, chunk_bytes, eff_factor) = if dst.vram_bar_bytes == 0 {
+    let (mode, chunk_bytes, eff_factor) = if src.is_integrated || dst.is_integrated {
+        advisories.push(format!(
+            "Transfer between GPU {} ({}) and GPU {} ({}) involves an integrated GPU (system RAM); using host-memory path.",
+            src.index, src.bdf, dst.index, dst.bdf
+        ));
+        (
+            TransportMode::HostStagedFallback,
+            DEFAULT_WINDOWED_CHUNK_BYTES,
+            0.50,
+        )
+    } else if dst.vram_bar_bytes == 0 {
         advisories.push(format!(
             "Destination GPU {} ({}) has no visible VRAM BAR; using host-staged fallback.",
             dst.index, dst.bdf
@@ -181,10 +207,10 @@ fn plan_pair(topo: &SystemTopology, src: &GpuInfo, dst: &GpuInfo) -> PairTransfe
         (m, chunk, 0.70)
     } else if dst.rebar_enabled {
         let factor = match proximity {
-            PcieProximity::SamePcieSwitch => 0.92,
-            PcieProximity::SameRootComplex => 0.80,
-            PcieProximity::CrossRootComplexSameNuma => 0.72,
-            PcieProximity::CrossNuma => 0.58,
+            PcieProximity::SamePcieSwitch => 0.94,
+            PcieProximity::SameRootComplex => 0.88,
+            PcieProximity::CrossRootComplexSameNuma => 0.76,
+            PcieProximity::CrossNuma => 0.60,
             PcieProximity::SelfDevice => 1.0,
         };
         (
@@ -202,10 +228,10 @@ fn plan_pair(topo: &SystemTopology, src: &GpuInfo, dst: &GpuInfo) -> PairTransfe
             .min(dst.vram_bar_bytes / 4)
             .max(4 * 1024 * 1024);
         let factor = match proximity {
-            PcieProximity::SamePcieSwitch => 0.82,
-            PcieProximity::SameRootComplex => 0.72,
-            PcieProximity::CrossRootComplexSameNuma => 0.65,
-            PcieProximity::CrossNuma => 0.50,
+            PcieProximity::SamePcieSwitch => 0.88,
+            PcieProximity::SameRootComplex => 0.84,
+            PcieProximity::CrossRootComplexSameNuma => 0.72,
+            PcieProximity::CrossNuma => 0.56,
             PcieProximity::SelfDevice => 1.0,
         };
         (TransportMode::WindowedBarP2pWrite, window, factor)
@@ -227,8 +253,19 @@ fn plan_pair(topo: &SystemTopology, src: &GpuInfo, dst: &GpuInfo) -> PairTransfe
 
 /// Orders GPUs to maximize PCIe locality along the collective ring
 /// (grouping by NUMA node, then PCIe root complex, then upstream switch prefix).
+/// Integrated GPUs are excluded from the P2P ring whenever discrete GPUs are present.
 fn build_locality_ring(topo: &SystemTopology) -> Vec<usize> {
-    let mut indices: Vec<usize> = topo.gpus.iter().map(|g| g.index).collect();
+    let discrete: Vec<usize> = topo
+        .gpus
+        .iter()
+        .filter(|g| !g.is_integrated)
+        .map(|g| g.index)
+        .collect();
+    let mut indices: Vec<usize> = if !discrete.is_empty() {
+        discrete
+    } else {
+        topo.gpus.iter().map(|g| g.index).collect()
+    };
     indices.sort_by(|&a, &b| {
         let ga = &topo.gpus[a];
         let gb = &topo.gpus[b];
@@ -282,6 +319,8 @@ mod tests {
                 256 * 1024 * 1024
             },
             rebar_enabled: rebar,
+            rebar_capability: RebarCapability::Present,
+            is_integrated: false,
             pci_root: pci_root.to_string(),
             upstream_bridges: bridges.iter().map(|s| (*s).to_string()).collect(),
         }
@@ -343,5 +382,94 @@ mod tests {
         let nv_to_intel = plan.pair(0, 2).unwrap();
         assert_eq!(nv_to_intel.proximity, PcieProximity::CrossNuma);
         assert_eq!(plan.ring_order, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn excludes_igpu_from_ring_and_checks_pascal_rebar_capability() {
+        let igpu = GpuInfo {
+            index: 0,
+            bdf: "0000:00:02.0".to_string(),
+            vendor: GpuVendor::Intel,
+            device_id: 0x3e98,
+            pci_class: 0x030000,
+            driver: Some("i915".to_string()),
+            render_node: Some("/dev/dri/renderD128".to_string()),
+            numa_node: -1,
+            iommu_group: Some(0),
+            link_speed: Some("Unknown".to_string()),
+            link_width: Some(0),
+            bars: Vec::new(),
+            vram_bar_bytes: 256 * 1024 * 1024,
+            rebar_enabled: false,
+            rebar_capability: RebarCapability::Absent,
+            is_integrated: true,
+            pci_root: "pci0000:00".to_string(),
+            upstream_bridges: Vec::new(),
+        };
+        let mut pascal_a = fake_gpu(
+            1,
+            "0000:01:00.0",
+            GpuVendor::Nvidia,
+            false,
+            -1,
+            "pci0000:00",
+            &["0000:00:01.0"],
+        );
+        pascal_a.link_speed = Some("8.0 GT/s PCIe".to_string());
+        pascal_a.link_width = Some(8);
+        pascal_a.rebar_capability = RebarCapability::Absent;
+
+        let mut pascal_b = fake_gpu(
+            2,
+            "0000:02:00.0",
+            GpuVendor::Nvidia,
+            false,
+            -1,
+            "pci0000:00",
+            &["0000:00:01.1"],
+        );
+        pascal_b.link_speed = Some("8.0 GT/s PCIe".to_string());
+        pascal_b.link_width = Some(8);
+        pascal_b.rebar_capability = RebarCapability::Absent;
+
+        let topo = SystemTopology {
+            gpus: vec![igpu, pascal_a, pascal_b],
+            bridges: BTreeMap::new(),
+            iommu_active: true,
+        };
+        let plan = TransferPlan::build(&topo);
+
+        // Ring must contain only the two discrete Pascal GPUs, not the Intel iGPU.
+        assert_eq!(plan.ring_order, vec![1, 2]);
+
+        // Pairs involving the iGPU must be classified as host-staged, not discrete P2P.
+        assert_eq!(
+            plan.pair(0, 1).unwrap().mode,
+            TransportMode::HostStagedFallback
+        );
+        assert_eq!(
+            plan.pair(1, 0).unwrap().mode,
+            TransportMode::HostStagedFallback
+        );
+
+        // Discrete Pascal pair uses windowed BAR P2P with ~6.1 GB/s Gen3 x8 estimate.
+        let p2p = plan.pair(1, 2).unwrap();
+        assert_eq!(p2p.mode, TransportMode::WindowedBarP2pWrite);
+        assert!(p2p.estimated_gbps > 5.9 && p2p.estimated_gbps < 6.4);
+
+        // Advisories: Pascal reports capability absent (not "enable Resizable BAR in BIOS"),
+        // and the Intel iGPU does not receive a ReBAR or `xe` driver suggestion.
+        assert!(plan
+            .system_advisories
+            .iter()
+            .any(|a| a.contains("GPU 1") && a.contains("capability absent")));
+        assert!(!plan
+            .system_advisories
+            .iter()
+            .any(|a| a.contains("enable Resizable BAR")));
+        assert!(!plan
+            .system_advisories
+            .iter()
+            .any(|a| a.contains("consider the modern `xe`")));
     }
 }

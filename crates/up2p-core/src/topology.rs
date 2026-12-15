@@ -17,6 +17,8 @@ pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 
 /// PCIe Extended Capability ID for Access Control Services (ACS).
 const PCI_EXT_CAP_ID_ACS: u16 = 0x000d;
+/// PCIe Extended Capability ID for Physical Resizable BAR.
+const PCI_EXT_CAP_ID_REBAR: u16 = 0x0015;
 /// ACS Control bits that redirect P2P traffic upstream (`RR | CR | UF | EC`).
 pub const PCI_ACS_P2P_REDIRECT_MASK: u16 = 0x003c;
 
@@ -115,6 +117,27 @@ impl AcsState {
     }
 }
 
+/// Physical Resizable BAR PCIe Extended Capability (`0x0015`) presence on a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebarCapability {
+    /// Device does not advertise the Physical Resizable BAR extended capability (e.g. Pascal).
+    Absent,
+    /// Device advertises the Physical Resizable BAR extended capability.
+    Present,
+    /// Extended config space (`>= 0x100`) could not be read (typically requires root).
+    UnknownPermissionDenied,
+}
+
+impl RebarCapability {
+    pub fn as_json_str(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Present => "present",
+            Self::UnknownPermissionDenied => "unknown",
+        }
+    }
+}
+
 /// One upstream PCIe bridge/root-port along a GPU's sysfs ancestry chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PciBridgeInfo {
@@ -151,6 +174,10 @@ pub struct GpuInfo {
     pub vram_bar_bytes: u64,
     /// Whether Resizable BAR appears active (`vram_bar_bytes > 256 MiB`).
     pub rebar_enabled: bool,
+    /// Whether the GPU advertises the PCIe Physical Resizable BAR extended capability (`0x0015`).
+    pub rebar_capability: RebarCapability,
+    /// Whether this GPU is a root-complex integrated GPU backed by shared system RAM (not discrete VRAM).
+    pub is_integrated: bool,
     /// PCI host bridge root identifier (e.g., `pci0000:00`).
     pub pci_root: String,
     /// Ordered list of ancestor PCIe bridges from root port down to direct parent bridge.
@@ -160,7 +187,11 @@ pub struct GpuInfo {
 impl GpuInfo {
     /// Estimated unidirectional PCIe payload bandwidth in GB/s from link speed and width.
     pub fn estimated_pcie_gbps(&self) -> Option<f64> {
-        let width = f64::from(self.link_width?);
+        let raw_width = self.link_width?;
+        if raw_width == 0 {
+            return None;
+        }
+        let width = f64::from(raw_width);
         let speed_str = self.link_speed.as_deref()?;
         let gt_per_sec: f64 = speed_str.split_whitespace().next()?.parse().ok()?;
         // Account for encoding overhead (8b/10b for Gen1/2, 128b/130b for Gen3-5, ~Flit for Gen6).
@@ -276,9 +307,17 @@ impl SystemTopology {
             let bars = parse_pci_resource_file(&resource_text);
             let vram_bar_bytes = largest_prefetchable_bar_bytes(&bars);
             let rebar_enabled = vram_bar_bytes > 256 * 1024 * 1024;
+            let rebar_capability = match probe_rebar_capability(&dev_path.join("config")) {
+                RebarCapability::UnknownPermissionDenied if rebar_enabled => {
+                    RebarCapability::Present
+                }
+                other => other,
+            };
 
             let canonical = fs::canonicalize(&dev_path).unwrap_or_else(|_| dev_path.clone());
             let (pci_root, upstream_bridges) = parse_sysfs_ancestry(&canonical, &bdf);
+            let is_integrated =
+                is_integrated_gpu(&upstream_bridges, link_width, link_speed.as_deref());
 
             for bridge_bdf in &upstream_bridges {
                 bridges.entry(bridge_bdf.clone()).or_insert_with(|| {
@@ -307,6 +346,8 @@ impl SystemTopology {
                 bars,
                 vram_bar_bytes,
                 rebar_enabled,
+                rebar_capability,
+                is_integrated,
                 pci_root,
                 upstream_bridges,
             });
@@ -409,6 +450,11 @@ impl SystemTopology {
             ));
             out.push_str(&format!("      \"rebar_enabled\": {},\n", g.rebar_enabled));
             out.push_str(&format!(
+                "      \"rebar_capability\": \"{}\",\n",
+                g.rebar_capability.as_json_str()
+            ));
+            out.push_str(&format!("      \"is_integrated\": {},\n", g.is_integrated));
+            out.push_str(&format!(
                 "      \"pci_root\": \"{}\",\n",
                 json_escape(&g.pci_root)
             ));
@@ -486,14 +532,19 @@ pub fn parse_sysfs_ancestry(canonical_path: &Path, endpoint_bdf: &str) -> (Strin
     (pci_root, bridges)
 }
 
-/// Parses a raw 4096-byte PCIe configuration space buffer for the ACS Extended Capability.
-pub fn parse_acs_from_config_space(config: &[u8]) -> AcsState {
-    if config.len() < 0x108 {
-        return AcsState::UnknownPermissionDenied;
+enum ExtCapLookup {
+    Found(usize),
+    NotPresent,
+    Unreadable,
+}
+
+fn find_pci_ext_cap(config: &[u8], target_cap_id: u16, min_cap_bytes: usize) -> ExtCapLookup {
+    if config.len() < 0x100 + min_cap_bytes {
+        return ExtCapLookup::Unreadable;
     }
     let mut offset: usize = 0x100;
     let mut visited = 0usize;
-    while offset >= 0x100 && offset + 8 <= config.len() && visited < 48 {
+    while offset >= 0x100 && offset + 4 <= config.len() && visited < 48 {
         visited += 1;
         let hdr = u32::from_le_bytes([
             config[offset],
@@ -506,25 +557,66 @@ pub fn parse_acs_from_config_space(config: &[u8]) -> AcsState {
         }
         let cap_id = (hdr & 0xffff) as u16;
         let next = ((hdr >> 20) & 0x0ffc) as usize;
-        if cap_id == PCI_EXT_CAP_ID_ACS {
-            let acs_ctrl = u16::from_le_bytes([config[offset + 6], config[offset + 7]]);
-            if (acs_ctrl & PCI_ACS_P2P_REDIRECT_MASK) != 0 {
-                return AcsState::Redirecting { acs_ctrl };
+        if cap_id == target_cap_id {
+            if offset + min_cap_bytes <= config.len() {
+                return ExtCapLookup::Found(offset);
             }
-            return AcsState::Disabled { acs_ctrl };
+            return ExtCapLookup::Unreadable;
         }
         if next == 0 || next == offset {
             break;
         }
         offset = next;
     }
-    AcsState::NotPresent
+    ExtCapLookup::NotPresent
+}
+
+/// Parses a raw 4096-byte PCIe configuration space buffer for the ACS Extended Capability.
+pub fn parse_acs_from_config_space(config: &[u8]) -> AcsState {
+    match find_pci_ext_cap(config, PCI_EXT_CAP_ID_ACS, 8) {
+        ExtCapLookup::Found(offset) => {
+            let acs_ctrl = u16::from_le_bytes([config[offset + 6], config[offset + 7]]);
+            if (acs_ctrl & PCI_ACS_P2P_REDIRECT_MASK) != 0 {
+                AcsState::Redirecting { acs_ctrl }
+            } else {
+                AcsState::Disabled { acs_ctrl }
+            }
+        }
+        ExtCapLookup::NotPresent => AcsState::NotPresent,
+        ExtCapLookup::Unreadable => AcsState::UnknownPermissionDenied,
+    }
+}
+
+/// Parses a raw 4096-byte PCIe configuration space buffer for the Physical Resizable BAR capability.
+pub fn parse_rebar_cap_from_config_space(config: &[u8]) -> RebarCapability {
+    match find_pci_ext_cap(config, PCI_EXT_CAP_ID_REBAR, 4) {
+        ExtCapLookup::Found(_) => RebarCapability::Present,
+        ExtCapLookup::NotPresent => RebarCapability::Absent,
+        ExtCapLookup::Unreadable => RebarCapability::UnknownPermissionDenied,
+    }
+}
+
+/// Detects whether a GPU is a root-complex integrated GPU (shared system RAM, no PCIe link).
+pub fn is_integrated_gpu(
+    upstream_bridges: &[String],
+    link_width: Option<u8>,
+    link_speed: Option<&str>,
+) -> bool {
+    upstream_bridges.is_empty()
+        && (link_width == Some(0) || link_speed.is_some_and(|s| s.eq_ignore_ascii_case("Unknown")))
 }
 
 fn probe_acs_state(config_path: &Path) -> AcsState {
     match fs::read(config_path) {
         Ok(bytes) => parse_acs_from_config_space(&bytes),
         Err(_) => AcsState::UnknownPermissionDenied,
+    }
+}
+
+fn probe_rebar_capability(config_path: &Path) -> RebarCapability {
+    match fs::read(config_path) {
+        Ok(bytes) => parse_rebar_cap_from_config_space(&bytes),
+        Err(_) => RebarCapability::UnknownPermissionDenied,
     }
 }
 
@@ -642,5 +734,44 @@ mod tests {
             parse_acs_from_config_space(&cfg),
             AcsState::Disabled { acs_ctrl: 0x0000 }
         );
+    }
+
+    #[test]
+    fn parses_rebar_extended_capability() {
+        // Short buffer (non-root 256-byte read) -> UnknownPermissionDenied
+        assert_eq!(
+            parse_rebar_cap_from_config_space(&[0u8; 256]),
+            RebarCapability::UnknownPermissionDenied
+        );
+
+        // Extended config space with only AER (0x0001), no ReBAR (0x0015) -> Absent (e.g. Pascal)
+        let mut cfg = vec![0u8; 4096];
+        let hdr0: u32 = 0x0001 | (1 << 16);
+        cfg[0x100..0x104].copy_from_slice(&hdr0.to_le_bytes());
+        assert_eq!(
+            parse_rebar_cap_from_config_space(&cfg),
+            RebarCapability::Absent
+        );
+
+        // Chain Physical Resizable BAR (0x0015) at 0x200 -> Present
+        let hdr0_chained: u32 = 0x0001 | (1 << 16) | (0x200 << 20);
+        cfg[0x100..0x104].copy_from_slice(&hdr0_chained.to_le_bytes());
+        let hdr1: u32 = u32::from(PCI_EXT_CAP_ID_REBAR) | (1 << 16);
+        cfg[0x200..0x204].copy_from_slice(&hdr1.to_le_bytes());
+        assert_eq!(
+            parse_rebar_cap_from_config_space(&cfg),
+            RebarCapability::Present
+        );
+    }
+
+    #[test]
+    fn detects_integrated_vs_discrete_gpus() {
+        assert!(is_integrated_gpu(&[], Some(0), Some("Unknown")));
+        assert!(!is_integrated_gpu(
+            &["0000:00:01.0".to_string()],
+            Some(8),
+            Some("8.0 GT/s PCIe")
+        ));
+        assert!(!is_integrated_gpu(&[], None, None));
     }
 }

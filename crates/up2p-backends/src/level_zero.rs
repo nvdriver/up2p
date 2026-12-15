@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use up2p_core::{
     BackendCapabilities, BackendKind, BufferId, DmaBufFd, ExportedMemory, GpuBackend, GpuDevice,
-    GpuInfo, GpuVendor, PeerMappingId, Result, SyncToken, SystemTopology, Up2pError,
+    GpuInfo, GpuVendor, PeerMappingId, RebarCapability, Result, SyncToken, SystemTopology,
+    Up2pError,
 };
 
 use crate::ze_ffi::*;
@@ -169,6 +170,8 @@ impl GpuBackend for LevelZeroBackend {
                         bars: Vec::new(),
                         vram_bar_bytes: 0,
                         rebar_enabled: false,
+                        rebar_capability: RebarCapability::UnknownPermissionDenied,
+                        is_integrated: false,
                         pci_root: "pci0000:00".to_string(),
                         upstream_bridges: Vec::new(),
                     });
