@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "up2p-torch"
+version = "0.1.0"
+description = "Cross-vendor GPU P2P Python & PyTorch collective adapter backed by libup2p.so"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["up2p_torch*"]

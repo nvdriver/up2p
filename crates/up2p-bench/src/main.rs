@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use up2p_backends::cuda::CudaBackend;
+use up2p_backends::level_zero::LevelZeroBackend;
 use up2p_backends::mock::MockBackend;
+use up2p_backends::rocm::RocmBackend;
 use up2p_backends::vulkan::VulkanBackend;
 use up2p_collectives::{Communicator, DataType, ReduceOp};
 use up2p_core::{GpuBackend, ReduceParams, SystemTopology, TransferPlan};
@@ -55,6 +57,8 @@ COMMANDS:
         --mock            Use the in-memory multi-vendor simulated fabric (default)
         --vulkan          Use live Vulkan VK_EXT_external_memory_dma_buf + SPIR-V reduce GPUs
         --cuda            Use live CUDA / nvdriver backend (+ CUDA->Vulkan dma-buf interop test)
+        --rocm            Use live AMD ROCm / HIP + HSA dma-buf backend
+        --level-zero      Use live Intel Level Zero / xe dma-buf backend
         --gpus <N>        Number of simulated GPUs in --mock mode (default: 3)
         --bytes <SIZE>    Tensor size in bytes (default: 4194304 = 4 MiB)
         --iters <N>       Benchmark iterations (default: 10)
@@ -214,6 +218,8 @@ enum BenchMode {
     Mock,
     Vulkan,
     Cuda,
+    Rocm,
+    LevelZero,
 }
 
 fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
@@ -228,6 +234,8 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
             "--mock" => mode = BenchMode::Mock,
             "--vulkan" => mode = BenchMode::Vulkan,
             "--cuda" => mode = BenchMode::Cuda,
+            "--rocm" => mode = BenchMode::Rocm,
+            "--level-zero" => mode = BenchMode::LevelZero,
             "--gpus" => {
                 i += 1;
                 gpus = args
@@ -285,6 +293,26 @@ fn cmd_bench(args: &[String]) -> up2p_core::Result<()> {
     match mode {
         BenchMode::Vulkan => return run_vulkan_bench(num_elems, aligned_bytes, iters),
         BenchMode::Cuda => return run_cuda_bench(num_elems, aligned_bytes, iters),
+        BenchMode::Rocm => {
+            let backend = RocmBackend::new()?;
+            return run_native_backend_smoke(
+                "ROCm / HIP",
+                &backend,
+                num_elems,
+                aligned_bytes,
+                iters,
+            );
+        }
+        BenchMode::LevelZero => {
+            let backend = LevelZeroBackend::new()?;
+            return run_native_backend_smoke(
+                "Intel Level Zero",
+                &backend,
+                num_elems,
+                aligned_bytes,
+                iters,
+            );
+        }
         BenchMode::Mock => {}
     }
 
@@ -580,6 +608,66 @@ fn run_cuda_bench(num_elems: usize, aligned_bytes: u64, iters: usize) -> up2p_co
         }
     }
 
+    dev.free_vram(buf)?;
+    Ok(())
+}
+
+fn run_native_backend_smoke(
+    label: &str,
+    backend: &dyn GpuBackend,
+    num_elems: usize,
+    aligned_bytes: u64,
+    iters: usize,
+) -> up2p_core::Result<()> {
+    let devices = backend.discover_devices()?;
+    if devices.is_empty() {
+        return Err(up2p_core::Up2pError::Unsupported(format!(
+            "No {label} devices discovered."
+        )));
+    }
+    let dev = &devices[0];
+    let buf = dev.alloc_vram(aligned_bytes)?;
+    let pattern: Vec<u8> = (0..aligned_bytes as usize)
+        .map(|i| ((i * 73 + 11) & 0xff) as u8)
+        .collect();
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        dev.write_host(buf, 0, &pattern)?;
+    }
+    dev.synchronize()?;
+    let htod_elapsed = t0.elapsed();
+
+    let mut readback = vec![0u8; aligned_bytes as usize];
+    dev.read_host(buf, 0, &mut readback)?;
+    if readback != pattern {
+        let _ = dev.free_vram(buf);
+        return Err(up2p_core::Up2pError::Backend(format!(
+            "{label} HtoD/DtoH readback verification mismatch"
+        )));
+    }
+    let htod_gbps =
+        (aligned_bytes as f64 * iters as f64) / htod_elapsed.as_secs_f64().max(1e-9) / 1e9;
+    println!("up2p {label} Smoke Benchmark");
+    println!(
+        "  Device     : {}({}, driver={})",
+        dev.info().vendor,
+        dev.info().bdf,
+        dev.info().driver.as_deref().unwrap_or("-")
+    );
+    println!(
+        "  Buffer     : {} ({} f32 elements)",
+        format_bytes(aligned_bytes),
+        num_elems
+    );
+    println!(
+        "  HtoD BW    : {:.2} GB/s ({iters} iters, readback PASS)",
+        htod_gbps
+    );
+    match dev.export_buffer(buf) {
+        Ok(_) => println!("  DMA-BUF Exp: PASS"),
+        Err(e) => println!("  DMA-BUF Exp: unavailable ({e})"),
+    }
     dev.free_vram(buf)?;
     Ok(())
 }

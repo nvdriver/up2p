@@ -26,3 +26,43 @@ jobs:
         run: |
           cargo build --release
           ./target/release/up2p bench --mock --gpus 3 --bytes 1048576 --iters 3
+      - name: Verify C ABI (up2p.h + up2p_ggml.h) and Python adapter
+        run: |
+          cc -Iinclude -Iadapters/ggml -x c - -Ltarget/release -lup2p -Wl,-rpath,$PWD/target/release -o /tmp/up2p_c_smoke <<'EOF'
+          #include <assert.h>
+          #include <stdio.h>
+          #include "up2p.h"
+          #include "up2p_ggml.h"
+          int main(void) {
+              up2p_ggml_ctx_t ctx;
+              assert(up2p_ggml_init(&ctx, UP2P_BACKEND_MOCK) == UP2P_OK);
+              assert(ctx.world_size == 3);
+              uint64_t bufs[3];
+              float in[3][8], out[8];
+              for (size_t r = 0; r < 3; r++) {
+                  assert(up2p_alloc_vram(ctx.comm, r, sizeof(in[r]), &bufs[r]) == UP2P_OK);
+                  for (int i = 0; i < 8; i++) in[r][i] = (float)(r + 1);
+                  assert(up2p_write_host(ctx.comm, r, bufs[r], 0, in[r], sizeof(in[r])) == UP2P_OK);
+              }
+              assert(up2p_ggml_all_reduce_f32(&ctx, bufs, 3, 8) == UP2P_OK);
+              for (size_t r = 0; r < 3; r++) {
+                  assert(up2p_read_host(ctx.comm, r, bufs[r], 0, out, sizeof(out)) == UP2P_OK);
+                  for (int i = 0; i < 8; i++) assert(out[i] == 6.0f);
+                  assert(up2p_free_vram(ctx.comm, r, bufs[r]) == UP2P_OK);
+              }
+              up2p_ggml_shutdown(&ctx);
+              printf("C ABI + GGML adapter smoke PASS\n");
+              return 0;
+          }
+          EOF
+          /tmp/up2p_c_smoke
+          PYTHONPATH=python python3 -c "
+          import array
+          from up2p_torch import BACKEND_MOCK, Up2pCommunicator, Up2pProcessGroup
+          with Up2pCommunicator(backend=BACKEND_MOCK, mock_gpu_count=3) as comm:
+              assert comm.world_size == 3
+              pg = Up2pProcessGroup(comm)
+              out = pg.all_reduce_f32_arrays([array.array('f', [1.0]*16), array.array('f', [2.0]*16), array.array('f', [3.0]*16)])
+              assert all(all(v == 6.0 for v in shard) for shard in out)
+          print('Python up2p_torch smoke PASS')
+          "

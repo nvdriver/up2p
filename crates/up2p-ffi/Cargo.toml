@@ -1,0 +1,19 @@
+[package]
+name = "up2p-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "C ABI shared/static library (libup2p) for PyTorch, llama.cpp/GGML, and C/C++ integration"
+
+[lib]
+name = "up2p"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+up2p-core = { path = "../up2p-core" }
+up2p-backends = { path = "../up2p-backends" }
+up2p-collectives = { path = "../up2p-collectives" }
+
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ members = [
     "crates/up2p-core",
     "crates/up2p-backends",
     "crates/up2p-collectives",
+    "crates/up2p-ffi",
     "crates/up2p-bench",
 ]
 
