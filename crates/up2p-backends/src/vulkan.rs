@@ -501,9 +501,9 @@ impl VulkanDevice {
 
     fn find_memory_type(&self, type_bits: u32, required_flags: VkFlags) -> Option<u32> {
         let count = (self.mem_props.memoryTypeCount as usize).min(VK_MAX_MEMORY_TYPES);
-        for i in 0..count {
+        for (i, mem_type) in self.mem_props.memoryTypes.iter().enumerate().take(count) {
             if (type_bits & (1u32 << i)) != 0
-                && (self.mem_props.memoryTypes[i].propertyFlags & required_flags) == required_flags
+                && (mem_type.propertyFlags & required_flags) == required_flags
             {
                 return Some(i as u32);
             }
