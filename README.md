@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/up2p-hero.jpg" alt="up2p — Universal Cross-Vendor GPU P2P over Linux dma-buf" width="100%" />
+</p>
+
 # up2p — Clean-Room Rust Universal Cross-Vendor GPU P2P
 
 `up2p` is a clean-room, vendor-neutral Rust runtime and collective communication library for **direct GPU-to-GPU VRAM sharing and peer-to-peer transfers across NVIDIA, AMD, and Intel GPUs on Linux** — built on mainline Linux **`dma-buf`**, **`pci-p2pdma`**, and **`sync_file` (`dma_fence`)**.
