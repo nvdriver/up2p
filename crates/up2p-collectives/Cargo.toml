@@ -1,0 +1,16 @@
+[package]
+name = "up2p-collectives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Rust multi-vendor GPU collectives (Send/Recv, Broadcast, Ring AllReduce, AllGather, ReduceScatter)"
+
+[dependencies]
+up2p-core = { path = "../up2p-core" }
+
+[dev-dependencies]
+up2p-backends = { path = "../up2p-backends" }
+
+[lints]
+workspace = true

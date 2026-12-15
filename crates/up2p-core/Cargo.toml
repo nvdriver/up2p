@@ -1,0 +1,10 @@
+[package]
+name = "up2p-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Rust core for cross-vendor GPU P2P over Linux dma-buf and PCIe P2PDMA"
+
+[lints]
+workspace = true

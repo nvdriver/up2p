@@ -1,0 +1,19 @@
+[package]
+name = "up2p-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI topology inspector, P2P transfer planner, and cross-vendor GPU benchmark for up2p"
+
+[[bin]]
+name = "up2p"
+path = "src/main.rs"
+
+[dependencies]
+up2p-core = { path = "../up2p-core" }
+up2p-backends = { path = "../up2p-backends" }
+up2p-collectives = { path = "../up2p-collectives" }
+
+[lints]
+workspace = true

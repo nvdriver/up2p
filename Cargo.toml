@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/up2p-core",
+    "crates/up2p-backends",
+    "crates/up2p-collectives",
+    "crates/up2p-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/nvdriver/up2p"
+homepage = "https://github.com/nvdriver/up2p"
+authors = ["nvdriver contributors"]
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

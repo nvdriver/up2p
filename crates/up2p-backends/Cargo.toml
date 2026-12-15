@@ -1,0 +1,21 @@
+[package]
+name = "up2p-backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-vendor GPU backends (Vulkan, CUDA/nvdriver, ROCm, Level Zero, Mock) for up2p"
+
+[dependencies]
+up2p-core = { path = "../up2p-core" }
+
+[features]
+default = ["mock"]
+mock = []
+vulkan = []
+cuda = []
+rocm = []
+level-zero = []
+
+[lints]
+workspace = true
